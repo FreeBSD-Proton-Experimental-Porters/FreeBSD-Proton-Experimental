@@ -138,7 +138,7 @@ OPTIONS_SUB=		yes
 MMAP32_DESC=		Legacy 470.x Nvidia driver support for the new WoW64
 PULSEAUDIO_DESC=	Build winepulse.drv
 
-MMAP32_EXTRA_PATCHES=		${FILESDIR}/extra-patch-wow64-legacy_drivers.patch
+MMAP32_EXTRA_PATCHES=	${FILESDIR}/extra-patch-wow64-legacy_drivers.patch
 
 PULSEAUDIO_BUILD_DEPENDS=	${LOCALBASE}/include/pulse/pulseaudio.h:audio/pulseaudio
 PULSEAUDIO_CONFIGURE_ON=	--with-pulse

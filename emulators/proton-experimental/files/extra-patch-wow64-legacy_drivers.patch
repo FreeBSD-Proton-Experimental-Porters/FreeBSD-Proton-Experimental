@@ -1,15 +1,32 @@
 --- loader/Makefile.in.orig
 +++ loader/Makefile.in
-@@ -14,7 +14,7 @@
+@@ -1,13 +1,14 @@
+ SOURCES = \
+ 	main.c \
++	mmap32.c \
+ 	preloader.c \
+ 	preloader_mac.c \
+ 	wine.desktop \
+ 	wine.inf.in \
+ 	wine_info.plist.in
  
- wine_OBJS = main.o
+-PROGRAMS = $(WINELOADER_PROGRAMS)
+-INSTALL_LIB = $(WINELOADER_PROGRAMS)
++PROGRAMS = $(WINELOADER_PROGRAMS) mmap32.so
++INSTALL_LIB = $(WINELOADER_PROGRAMS) mmap32.so
+ UNIX_CFLAGS = -fPIE
+ 
+ preloader_EXTRADEFS = -fno-builtin
+@@ -16,6 +17,9 @@
  wine_DEPS = $(WINELOADER_DEPENDS)
--wine_LDFLAGS = $(WINELOADER_LDFLAGS) $(LDEXECFLAGS) $(PTHREAD_LIBS)
-+wine_LDFLAGS = $(WINELOADER_LDFLAGS) -Wl,--export-dynamic-symbol=mmap -Wl,--export-dynamic-symbol=munmap $(LDEXECFLAGS) $(PTHREAD_LIBS)
+ wine_LDFLAGS = $(WINELOADER_LDFLAGS) $(LDEXECFLAGS) $(PTHREAD_LIBS)
  
++mmap32_so_OBJS = mmap32.o
++mmap32_so_LDFLAGS = -shared
++
  wine_preloader_OBJS = preloader.o preloader_mac.o
  wine_preloader_DEPS = $(WINELOADER_DEPENDS)
-
+ wine_preloader_LDFLAGS = $(WINEPRELOADER_LDFLAGS)
 --- loader/main.c.orig
 +++ loader/main.c
 @@ -39,6 +39,7 @@
@@ -20,39 +37,57 @@
  
  #if defined(__APPLE__) && defined(__x86_64__) && !defined(HAVE_WINE_PRELOADER)
  
-@@ -192,6 +193,7 @@
+@@ -181,20 +182,37 @@
+     return handle;
+ }
+ 
++static void *load_mmap32( const char *argv0 )
++{
++    char *dir, *path;
++    void *handle;
+ 
++    if (!mmap32_enabled()) return NULL;
++    if (!(dir = realpath_dirname( get_self_exe() )) &&
++        !(dir = realpath_dirname( argv0 ))) return NULL;
++    path = build_path( dir, "mmap32.so" );
++    handle = mmap32_load( path );
++    free( path );
++    free( dir );
++    return handle;
++}
++
++
+ /**********************************************************************
+  *           main
+  */
+ int main( int argc, char *argv[] )
+ {
+-    void *handle;
++    void *handle, *mmap32;
+ 
+     init_reserved_areas();
++    mmap32 = load_mmap32( argv[0] );
+ 
+     if ((handle = try_dlopen( get_self_exe() )) ||
          (handle = try_dlopen( argv[0] )))
      {
          void (*init_func)(int, char **) = dlsym( handle, "__wine_main" );
-+        mmap32_set_ntdll_handle( handle );
++        mmap32_set_ntdll_handle( mmap32, handle );
          if (init_func) init_func( argc, argv );
          fprintf( stderr, "wine: __wine_main function not found in ntdll.so\n" );
          exit(1);
-
 --- /dev/null
 +++ loader/mmap32.h
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,63 @@
 +/*
-+ * Low-address mmap() for 32-bit Vulkan device mappings on FreeBSD.
++ * Runtime opt-in for the low-address mmap() interposition.
 + *
-+ * FreeBSD's NVIDIA Vulkan driver (470.xx) exposes neither
-+ * VK_EXT_external_memory_host nor VK_EXT_map_memory_placed.  In new-WoW64
-+ * mode winevulkan then has no way to obtain a device mapping below 4GB and
-+ * rejects it with VK_ERROR_OUT_OF_HOST_MEMORY.
++ * The interposition lives in mmap32.so and is loaded with RTLD_GLOBAL only
++ * when WINE_MMAP32 is set, so a normal Wine start has no extra mmap()/munmap()
++ * indirection and exports no interposing symbols.
 + *
-+ * Only mmap() and munmap() are exported from the loader (with
-+ * -Wl,--export-dynamic-symbol), so the rest of its symbols stay private.
-+ * Interposing those two functions also catches the calls made by dlopen()ed
-+ * Vulkan drivers.  For character device mappings without an address, reserve
-+ * space through Wine's own virtual memory allocator and place the driver
-+ * mapping there with MAP_FIXED.  If the allocator does not return a usable
-+ * low address, the reservation is released and the normal mmap() path is
-+ * used instead.
-+ *
-+ * The interposition is disabled by default, so Wine keeps its normal
-+ * behaviour: mmap()/munmap() are forwarded straight to the kernel wrappers
-+ * without touching ntdll.  Set WINE_MMAP32=1 (or "yes", "on", "true") at
-+ * runtime to enable it.  WINE_MMAP32_DEBUG=1 enables the debug log.
++ * WINE_MMAP32=1 (or "yes", "on", "true") enables the workaround.
++ * WINE_MMAP32_DEBUG=1 enables its debug log.
 + */
 +
 +#ifndef __WINE_LOADER_MMAP32_H
@@ -63,14 +98,83 @@
 +#include <dlfcn.h>
 +#include <stdio.h>
 +#include <stdlib.h>
++
++static inline int mmap32_enabled(void)
++{
++    const char *env = getenv( "WINE_MMAP32" );
++
++    if (!env) return 0;
++    return env[0] == '1' || env[0] == 'y' || env[0] == 'Y' ||
++           env[0] == 't' || env[0] == 'T' ||
++           ((env[0] == 'o' || env[0] == 'O') &&
++            (env[1] == 'n' || env[1] == 'N'));
++}
++
++/* Load the interposition module.  Must run before ntdll.so is opened. */
++static inline void *mmap32_load( const char *path )
++{
++    void *handle;
++
++    if (!mmap32_enabled()) return NULL;
++    handle = dlopen( path, RTLD_NOW | RTLD_GLOBAL );
++    if (!handle)
++        fprintf( stderr, "wine: could not load %s: %s\n", path, dlerror() );
++    return handle;
++}
++
++/* Hand the ntdll handle to the module once ntdll.so is open. */
++static inline void mmap32_set_ntdll_handle( void *module, void *ntdll )
++{
++    void (*set_handle)( void * );
++
++    if (!module) return;
++    set_handle = (void (*)( void * ))dlsym( module, "mmap32_set_ntdll_handle" );
++    if (set_handle) set_handle( ntdll );
++    else fprintf( stderr, "wine: mmap32.so has no mmap32_set_ntdll_handle: %s\n", dlerror() );
++}
++
++#else
++
++static inline int mmap32_enabled(void) { return 0; }
++static inline void *mmap32_load( const char *path ) { (void)path; return NULL; }
++static inline void mmap32_set_ntdll_handle( void *module, void *ntdll ) { (void)module; (void)ntdll; }
++
++#endif
++
++#endif /* __WINE_LOADER_MMAP32_H */
+--- /dev/null
++++ loader/mmap32.c
+@@ -0,0 +1,246 @@
++/*
++ * Low-address mmap() interposition for 32-bit Vulkan device mappings.
++ *
++ * Some Vulkan drivers do not expose VK_EXT_external_memory_host or
++ * VK_EXT_map_memory_placed.  In new-WoW64 mode winevulkan then cannot obtain
++ * a device mapping below 4GB and fails with VK_ERROR_OUT_OF_HOST_MEMORY.
++ *
++ * This module is loaded with RTLD_GLOBAL by the Wine loader only when
++ * WINE_MMAP32 is set, so it interposes mmap()/munmap() for ntdll and for
++ * dlopen()ed drivers without adding any symbol to a normal Wine build.
++ *
++ * Normal mappings are forwarded to the public, cancellable libc
++ * mmap()/munmap() (FBSD_1.0).  Only character device mappings that need a
++ * low address use the private __sys_mmap()/__sys_munmap() entry points:
++ * space is reserved through ntdll's virtual memory allocator and the driver
++ * mapping is placed there with MAP_FIXED.
++ */
++
++#if defined(__FreeBSD__) && defined(__x86_64__)
++
++#include <dlfcn.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
 +#include <sys/mman.h>
 +#include <sys/stat.h>
 +#include <sys/types.h>
 +#include <unistd.h>
 +
-+extern char **environ;
-+
-+/* Private libc wrappers: bypass any interposition, including our own. */
++/* Private libc entry points: only used for the opt-in low-address path. */
 +extern void *__sys_mmap( void *, size_t, int, int, int, off_t );
 +extern int __sys_munmap( void *, size_t );
 +
@@ -80,7 +184,7 @@
 +#define MMAP32_PAGE_MASK      0xfffUL
 +#define MMAP32_MAX_ALLOCS     8192
 +
-+typedef long NTSTATUS;
++typedef int32_t NTSTATUS;
 +typedef NTSTATUS (*mmap32_alloc_fn)( void *, void **, unsigned long, size_t *, unsigned int, unsigned int );
 +typedef NTSTATUS (*mmap32_free_fn)( void *, void **, size_t *, unsigned int );
 +
@@ -96,25 +200,49 @@
 +static struct mmap32_alloc mmap32_allocs[MMAP32_MAX_ALLOCS];
 +static volatile int mmap32_allocs_lock;
 +static int mmap32_nt_tried;
-+static int mmap32_enabled = -1;
 +static int mmap32_debug = -1;
++static void *(*mmap32_real_mmap)( void *, size_t, int, int, int, off_t );
++static int (*mmap32_real_munmap)( void *, size_t );
++static void *mmap32_libc_handle;
++static volatile int mmap32_libc_lock;
 +
-+static void mmap32_set_ntdll_handle( void *handle )
++/* Called by the loader once ntdll.so has been opened. */
++__attribute__((visibility("default")))
++void mmap32_set_ntdll_handle( void *handle )
 +{
 +    mmap32_ntdll_handle = handle;
 +}
 +
-+static void mmap32_init_config(void)
++static int mmap32_is_debug(void)
 +{
-+    const char *env;
++    if (mmap32_debug < 0) mmap32_debug = getenv( "WINE_MMAP32_DEBUG" ) != NULL;
++    return mmap32_debug;
++}
 +
-+    if (mmap32_enabled >= 0) return;
-+    env = environ ? getenv( "WINE_MMAP32" ) : NULL;
-+    mmap32_enabled = env && (env[0] == '1' || env[0] == 'y' || env[0] == 'Y' ||
-+                             env[0] == 't' || env[0] == 'T' ||
-+                             ((env[0] == 'o' || env[0] == 'O') &&
-+                              (env[1] == 'n' || env[1] == 'N')));
-+    if (mmap32_debug < 0 && environ) mmap32_debug = getenv( "WINE_MMAP32_DEBUG" ) != NULL;
++/* Resolve the public, cancellable libc entry points without recursing. */
++static void mmap32_init_libc(void)
++{
++    if (mmap32_real_mmap) return;
++    if (__sync_lock_test_and_set( &mmap32_libc_lock, 1 )) return;
++    if (!mmap32_real_mmap)
++    {
++        mmap32_libc_handle = dlopen( "libc.so.7", RTLD_NOLOAD | RTLD_LAZY );
++        if (!mmap32_libc_handle) mmap32_libc_handle = dlopen( "libc.so.7", RTLD_LAZY );
++        if (mmap32_libc_handle)
++        {
++            mmap32_real_mmap = (void *(*)( void *, size_t, int, int, int, off_t ))
++                dlsym( mmap32_libc_handle, "mmap" );
++            mmap32_real_munmap = (int (*)( void *, size_t ))
++                dlsym( mmap32_libc_handle, "munmap" );
++        }
++    }
++    __sync_lock_release( &mmap32_libc_lock );
++}
++
++__attribute__((constructor))
++static void mmap32_ctor(void)
++{
++    mmap32_init_libc();
 +}
 +
 +static void mmap32_init_ntdll(void)
@@ -174,15 +302,15 @@
 +
 +    status = mmap32_nt_allocate( (void *)-1, &base, 0, &alloc_size,
 +                                 MMAP32_MEM_RESERVE, MMAP32_PAGE_READWRITE );
-+    if (mmap32_debug)
-+        fprintf( stderr, "[mmap32] NtAllocateVirtualMemory -> %#lx base=%p size=%zu\n",
-+                 (unsigned long)status, base, alloc_size );
++    if (mmap32_is_debug())
++        fprintf( stderr, "[mmap32] NtAllocateVirtualMemory -> %#x base=%p size=%zu\n",
++                 (unsigned int)status, base, alloc_size );
 +    if (status || !base) return MAP_FAILED;
 +
 +    if ((unsigned long)base >> 32)
 +    {
 +        size_t zero = 0;
-+        if (mmap32_debug) fprintf( stderr, "[mmap32] releasing high address %p\n", base );
++        if (mmap32_is_debug()) fprintf( stderr, "[mmap32] releasing high address %p\n", base );
 +        if (mmap32_nt_free) mmap32_nt_free( (void *)-1, &base, &zero, MMAP32_MEM_RELEASE );
 +        return MAP_FAILED;
 +    }
@@ -191,7 +319,7 @@
 +    if (ret != base)
 +    {
 +        size_t zero = 0;
-+        if (mmap32_debug) fprintf( stderr, "[mmap32] MAP_FIXED at %p failed: %p\n", base, ret );
++        if (mmap32_is_debug()) fprintf( stderr, "[mmap32] MAP_FIXED at %p failed: %p\n", base, ret );
 +        if (ret != MAP_FAILED) __sys_munmap( ret, len );
 +        if (mmap32_nt_free) mmap32_nt_free( (void *)-1, &base, &zero, MMAP32_MEM_RELEASE );
 +        return MAP_FAILED;
@@ -201,52 +329,57 @@
 +    return ret;
 +}
 +
-+__attribute__((visibility("default"))) void *mmap( void *addr, size_t len, int prot, int flags, int fd, off_t off )
++__attribute__((visibility("default")))
++void *mmap( void *addr, size_t len, int prot, int flags, int fd, off_t off )
 +{
-+    static __thread int in_progress;
 +    struct stat st;
 +    void *ret;
 +
-+    mmap32_init_config();
-+    if (!mmap32_enabled) return __sys_mmap( addr, len, prot, flags, fd, off );
-+    if (in_progress) return __sys_mmap( addr, len, prot, flags, fd, off );
++    mmap32_init_libc();
++    if (!mmap32_real_mmap)
++        return __sys_mmap( addr, len, prot, flags, fd, off );
++    if (!mmap32_ntdll_handle)
++        return mmap32_real_mmap( addr, len, prot, flags, fd, off );
 +
-+    if (fd >= 0 && !addr && !(flags & MAP_FIXED) && len && !fstat( fd, &st ) && S_ISCHR( st.st_mode ))
++    if (fd >= 0 && !addr && !(flags & MAP_FIXED) && len &&
++        !fstat( fd, &st ) && S_ISCHR( st.st_mode ))
 +    {
-+        in_progress = 1;
 +        mmap32_init_ntdll();
 +        ret = mmap32_low_map( len, prot, flags, fd, off );
-+        in_progress = 0;
 +        if (ret != MAP_FAILED)
 +        {
-+            if (mmap32_debug) fprintf( stderr, "[mmap32] fd=%d len=%zu -> %p\n", fd, len, ret );
++            if (mmap32_is_debug())
++                fprintf( stderr, "[mmap32] fd=%d len=%zu -> %p\n", fd, len, ret );
 +            return ret;
 +        }
-+        return __sys_mmap( NULL, len, prot, flags, fd, off );
++        return mmap32_real_mmap( NULL, len, prot, flags, fd, off );
 +    }
 +
-+    return __sys_mmap( addr, len, prot, flags, fd, off );
++    return mmap32_real_mmap( addr, len, prot, flags, fd, off );
 +}
 +
-+__attribute__((visibility("default"))) int munmap( void *addr, size_t len )
++__attribute__((visibility("default")))
++int munmap( void *addr, size_t len )
 +{
 +    void *base = addr;
 +    size_t size;
 +    int ret;
 +
-+    mmap32_init_config();
++    mmap32_init_libc();
++    if (!mmap32_real_munmap)
++        return __sys_munmap( addr, len );
 +
-+    ret = __sys_munmap( addr, len );
-+    if (!ret && mmap32_enabled)
++    ret = mmap32_real_munmap( addr, len );
++    if (!ret && mmap32_ntdll_handle)
 +    {
 +        mmap32_init_ntdll();
 +        if (mmap32_nt_free && mmap32_track_take( addr, len, &size ))
 +        {
 +            size_t zero = 0;
 +            NTSTATUS status = mmap32_nt_free( (void *)-1, &base, &zero, MMAP32_MEM_RELEASE );
-+            if (mmap32_debug)
-+                fprintf( stderr, "[mmap32] munmap %p len=%zu release=%zu status=%#lx\n",
-+                         addr, len, size, (unsigned long)status );
++            if (mmap32_is_debug())
++                fprintf( stderr, "[mmap32] munmap %p len=%zu release=%zu status=%#x\n",
++                         addr, len, size, (unsigned int)status );
 +        }
 +    }
 +    return ret;
@@ -254,22 +387,10 @@
 +
 +#else  /* __FreeBSD__ && __x86_64__ */
 +
-+static void mmap32_set_ntdll_handle( void *handle ) { (void)handle; }
++/* Keep an empty object on other platforms. */
++typedef int mmap32_dummy;
 +
 +#endif /* __FreeBSD__ && __x86_64__ */
-+
-+#endif /* __WINE_LOADER_MMAP32_H */
-
---- tools/wine/Makefile.in.orig
-+++ tools/wine/Makefile.in
-@@ -8,5 +8,6 @@
- 	wine.pl.UTF-8.man.in
- 
- wine_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DLIBDIR="\"${libdir}\""
-+wine_LDFLAGS = -Wl,--export-dynamic-symbol=mmap -Wl,--export-dynamic-symbol=munmap
- 
- INSTALL_LIB = $(PROGRAMS)
-
 --- tools/wine/wine.c.orig
 +++ tools/wine/wine.c
 @@ -24,6 +24,8 @@
@@ -281,17 +402,31 @@
  static const char *bindir;
  static const char *libdir;
  
-@@ -55,10 +57,13 @@
+@@ -52,13 +54,27 @@
+     exit(1);
+ }
+ 
++static void *load_mmap32(void)
++{
++    const char *arch_dir = get_arch_dir( get_default_target() );
++
++    if (!mmap32_enabled()) return NULL;
++    if (bindir && strendswith( bindir, "/tools/wine" ))
++        return mmap32_load( strmake( "%s/../../loader/mmap32.so", bindir ));
++    return mmap32_load( strmake( "%s/wine%s/mmap32.so", libdir, arch_dir ));
++}
++
  int main( int argc, char *argv[] )
  {
      void (*init_func)(int, char **);
-+    void *handle;
++    void *handle, *mmap32;
  
      bindir = get_bindir( argv[0] );
      libdir = get_libdir( bindir );
 -    init_func = dlsym( load_ntdll(), "__wine_main" );
++    mmap32 = load_mmap32();
 +    handle = load_ntdll();
-+    mmap32_set_ntdll_handle( handle );
++    mmap32_set_ntdll_handle( mmap32, handle );
 +    init_func = dlsym( handle, "__wine_main" );
      if (init_func) init_func( argc, argv );
  

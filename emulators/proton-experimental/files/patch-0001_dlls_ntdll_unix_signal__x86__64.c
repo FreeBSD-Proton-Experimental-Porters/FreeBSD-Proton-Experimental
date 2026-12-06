@@ -1,5 +1,5 @@
---- dlls/ntdll/unix/signal_x86_64.c.orig	2026-10-21 12:32:13.000000000 -0700
-+++ dlls/ntdll/unix/signal_x86_64.c	2026-10-30 22:30:54.304436000 -0700
+--- dlls/ntdll/unix/signal_x86_64.c.orig	2026-12-02 14:53:34.000000000 -0800
++++ dlls/ntdll/unix/signal_x86_64.c	2026-12-06 12:54:07.269957000 -0800
 @@ -208,6 +208,9 @@ __ASM_GLOBAL_FUNC( modify_ldt,
  
  #elif defined(__FreeBSD__) || defined (__FreeBSD_kernel__)
@@ -204,7 +204,16 @@
                     "movq 0x378(%rcx),%r10\n\t" /* thread_data->syscall_frame */
                     "movq 0xa0(%r10),%r11\n\t"  /* frame->prev_frame */
                     "movq %r11,0x378(%rcx)\n\t" /* syscall_frame = prev_frame */
-@@ -2820,7 +2952,7 @@ static void usr1_handler( int signal, siginfo_t *sigin
+@@ -2064,7 +2196,7 @@ static void handle_syscall_opcode( ucontext_t *sigcont
+     TRACE_(seh)( "rax %#lx, rip %#lx.\n", (long)RAX_sig(sigcontext), (long)RIP_sig(sigcontext) );
+ 
+     frame->rip = RIP_sig(sigcontext) + 0xb;
+-    frame->rcx = RIP_sig(sigcontext);
++    frame->rcx = RIP_sig(sigcontext) + 0xa;
+     frame->eflags = EFL_sig(sigcontext);
+     frame->restore_flags = 0;
+     if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
+@@ -2859,7 +2991,7 @@ static void usr1_handler( int signal, siginfo_t *sigin
      }
  }
  
@@ -213,10 +222,11 @@
  /**********************************************************************
   *		sigsys_handler
   *
-@@ -2832,8 +2964,68 @@ static void sigsys_handler( int signal, siginfo_t *sig
+@@ -2870,6 +3002,67 @@ static void sigsys_handler( int signal, siginfo_t *sig
+ {
      extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
      ucontext_t *ucontext = init_handler( sigcontext );
-     struct syscall_frame *frame = get_syscall_frame();
++    struct syscall_frame *frame = get_syscall_frame();
 +#if defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
 +    /* Arrived in BLOCK state (SUD intercepted Windows PE syscall stub).
 +     * Set ALLOW immediately so any syscall in C code below is not re-intercepted,
@@ -242,8 +252,6 @@
 +        }
 +    }
 +#endif
- 
-     TRACE_(seh)("SIGSYS, rax %#llx, rip %#llx.\n", RAX_sig(ucontext), RIP_sig(ucontext));
 +
 +#ifdef __FreeBSD__
 +    if (siginfo->si_code == SIGSYS_DISPATCH)
@@ -282,16 +290,7 @@
  
  #ifdef __linux__
      if (!syscall_dispatch_enabled)
-@@ -2855,7 +3047,7 @@ static void sigsys_handler( int signal, siginfo_t *sig
- #endif
- 
-     frame->rip = RIP_sig(ucontext) + 0xb;
--    frame->rcx = RIP_sig(ucontext);
-+    frame->rcx = RIP_sig(ucontext) + 0xa; /* Windows stub: syscall insn ends at byte 10 */
-     frame->eflags = EFL_sig(ucontext);
-     frame->restore_flags = 0;
-     if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
-@@ -2891,6 +3083,16 @@ void ldt_set_entry( WORD sel, LDT_ENTRY entry )
+@@ -2915,6 +3108,16 @@ void ldt_set_entry( WORD sel, LDT_ENTRY entry )
      if ((ret = modify_ldt( &ldt_info ))) ERR( "modify_ldt failed %d\n", ret );
  #elif defined(__APPLE__)
      if (i386_set_ldt(sel >> 3, (union ldt_entry *)&entry, 1) < 0) perror("i386_set_ldt");
@@ -308,13 +307,10 @@
  #else
      fprintf( stderr, "No LDT support on this platform\n" );
      exit(1);
-@@ -3009,7 +3211,90 @@ static int libc_addr_cb( struct dl_phdr_info *info, si
-     libc_size = size;
-     TRACE_(seh)( "found signal trampoline in %s\n", info->dlpi_name);
-     return 1;
-+}
-+#endif
-+
+@@ -3036,6 +3239,88 @@ static int libc_addr_cb( struct dl_phdr_info *info, si
+ }
+ #endif
+ 
 +#ifdef __FreeBSD__
 +static __siginfohandler_t *libthr_signal_handlers[_SIG_MAXSIG];
 +
@@ -327,7 +323,6 @@
 +{
 +    struct amd64_thread_data *thread_data = amd64_thread_data();
 +    void *pthread_teb = thread_data->pthread_teb;
-+    ucontext_t *uc = (ucontext_t *)_ucp;
 +
 +    if (pthread_teb)
 +    {
@@ -365,7 +360,7 @@
 +    }
 +
 +    libthr_signal_handlers[sig - 1](sig, info, _ucp);
- }
++}
 +
 +extern int __sys_sigaction(int, const struct sigaction * restrict, struct sigaction * restrict);
 +
@@ -396,10 +391,12 @@
 +
 +    return 0;
 +}
- #endif
- 
++#endif
++
  /**********************************************************************
-@@ -3041,6 +3326,11 @@ void signal_init_process(void)
+  *		signal_init_process
+  */
+@@ -3065,6 +3350,11 @@ void signal_init_process(void)
          fs32_sel = alloc_fs_sel( -1, wow_teb );
  #elif defined(__APPLE__)
          cs32_sel = ldt_alloc_entry( ldt_make_cs32_entry() );
@@ -411,7 +408,7 @@
  #endif
      }
  
-@@ -3065,7 +3355,29 @@ void signal_init_process(void)
+@@ -3089,7 +3379,29 @@ void signal_init_process(void)
      if (sigaction( SIGSEGV, &sig_act, NULL ) == -1) goto error;
      if (sigaction( SIGILL, &sig_act, NULL ) == -1) goto error;
      if (sigaction( SIGBUS, &sig_act, NULL ) == -1) goto error;
@@ -442,7 +439,7 @@
      sig_act.sa_sigaction = sigsys_handler;
      if (sigaction( SIGSYS, &sig_act, NULL ) == -1) goto error;
  #endif
-@@ -3127,6 +3439,13 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry,
+@@ -3151,6 +3463,13 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry,
          WARN_(seh)( "could not enable syscall user dispatch\n" );
  #elif defined (__FreeBSD__) || defined (__FreeBSD_kernel__)
      amd64_set_gsbase( teb );
@@ -456,7 +453,7 @@
  #elif defined(__NetBSD__)
      sysarch( X86_64_SET_GSBASE, &teb );
  #elif defined (__APPLE__)
-@@ -3261,6 +3580,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -3286,6 +3605,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
                     "movl $0,0xb4(%rcx)\n\t"        /* frame->restore_flags */
                     __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") ":\n\t"
@@ -466,7 +463,7 @@
                     "movq %rbx,0x08(%rcx)\n\t"
                     __ASM_CFI_REG_IS_AT1(rbx, rcx, 0x08)
                     "movq %rdx,0x18(%rcx)\n\t"
-@@ -3357,8 +3679,26 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -3382,8 +3704,26 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                     "xorl %esi,%esi\n\t"
                     "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
@@ -493,7 +490,7 @@
  #endif
                     "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
                     "movl 0xb0(%rcx),%eax\n\t"      /* frame->syscall_id */
-@@ -3415,6 +3755,21 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -3440,6 +3780,21 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "syscall\n\t"
                     "movq %rdx,%rcx\n\t"
                     "movq %r8,%rax\n\t"
@@ -515,7 +512,7 @@
  #endif
                     "movl 0xb4(%rcx),%edx\n\t"      /* frame->restore_flags */
                     "testl $0x48,%edx\n\t"          /* CONTEXT_FLOATING_POINT | CONTEXT_XSTATE */
-@@ -3586,6 +3941,9 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+@@ -3611,6 +3966,9 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                     __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
                     "movl $0x20000,0xb4(%rcx)\n\t"  /* frame->restore_flags <- RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT */
                     __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_prolog_end") ":\n\t"
@@ -525,7 +522,7 @@
                     "movq %rbx,0x08(%rcx)\n\t"
                     __ASM_CFI_REG_IS_AT1(rbx, rcx, 0x08)
                     "movq %rsi,0x20(%rcx)\n\t"
-@@ -3648,6 +4006,22 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+@@ -3673,6 +4031,22 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                     "xorl %esi,%esi\n\t"
                     "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
                     "syscall\n\t"
@@ -548,7 +545,7 @@
  #endif
                     "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
                     "movq %r8,%rdi\n\t"             /* args */
-@@ -3686,6 +4060,20 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+@@ -3711,6 +4085,20 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                     "movq %r14,%rcx\n\t"
                     "movq %rdx,%rax\n\t"
                     "movq 0x60(%rcx),%r14\n\t"

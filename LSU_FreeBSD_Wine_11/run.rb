@@ -147,7 +147,7 @@ def set_up()
 
         if not hasattr(self, "_lsu_log_tee"):
             self.log_file.flush()
-            self._lsu_log_tee = subprocess.Popen(["/usr/bin/tee", "-a", self.log_file.name], stdin=subprocess.PIPE, stdout=sys.stderr, bufsize=0)
+            self._lsu_log_tee = subprocess.Popen(["/usr/bin/tee", "-a", os.path.abspath(self.log_file.name)], stdin=subprocess.PIPE, stdout=sys.stderr, bufsize=0)
 
         return self._lsu_log_tee.stdin
 

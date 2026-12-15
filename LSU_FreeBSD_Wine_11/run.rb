@@ -139,8 +139,24 @@ def set_up()
 
           str = File.read("#{target}.bak")
 
-          # hijacking stderr/stdout is a bit rude
-          raise if !str.gsub!(', stderr=self.log_file, stdout=self.log_file', '')
+          # Mirror Proton output to console and log file when logging is enabled.
+          logging_patch = <<'PYTHON'
+    def lsu_log_stream(self):
+        if self.log_file is None:
+            return None
+
+        if not hasattr(self, "_lsu_log_tee"):
+            self.log_file.flush()
+            self._lsu_log_tee = subprocess.Popen(["/usr/bin/tee", "-a", os.path.abspath(self.log_file.name)], stdin=subprocess.PIPE, stdout=sys.stderr, bufsize=0)
+
+        return self._lsu_log_tee.stdin
+
+    def run_proc(self, args, local_env=None):
+PYTHON
+
+          raise "Cannot patch Proton logging" unless str.sub!('    def run_proc(self, args, local_env=None):', logging_patch.chomp)
+
+          raise "Cannot patch Proton output streams" unless str.gsub!(', stderr=self.log_file, stdout=self.log_file', ', stderr=self.lsu_log_stream(), stdout=self.lsu_log_stream()')
 
           # Proton doesn't know anything about LD_ vs LD_32_ distinction
           raise if !str.gsub!('ld_path_var = "LD_LIBRARY_PATH"',              'ld_path_var = "__LD_LIBRARY_PATH"')

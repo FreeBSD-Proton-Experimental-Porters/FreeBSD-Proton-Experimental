@@ -170,6 +170,18 @@ PYTHON
 
           raise if !str.gsub!('g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", ', '')
 
+          # Wine Mono may delete its .NET placeholders through symlinks.
+          # Keep the package-managed originals safe by copying these into the prefix.
+          mono_dlls = %w(
+            aspnet_regiis.exe diasymreader.dll fusion.dll mscorwks.dll
+            ngen.exe presentationfontcache.exe regasm.exe regsvcs.exe
+            servicemodelreg.exe
+          ).join(',')
+          marker = '            # If any of this info changes, we must rerun the tasks below'
+          raise "Cannot patch Proton DLL copy patterns" unless str.sub!(marker) {
+            "            builtin_dll_copy += \",#{mono_dlls}\"\n\n#{marker}"
+          }
+
           File.write(target, str)
           File.chmod(0700, target)
         end

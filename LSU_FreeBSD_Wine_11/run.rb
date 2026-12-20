@@ -182,6 +182,10 @@ PYTHON
             "            builtin_dll_copy += \",#{mono_dlls}\"\n\n#{marker}"
           }
 
+          # Use host GStreamer plugins.
+          raise if !str.gsub!('self.env["GST_PLUGIN_SYSTEM_PATH_1_0"] = \':\'.join([lib + "/gstreamer-1.0" for lib in ld_library_path])',
+                               'self.env["GST_PLUGIN_SYSTEM_PATH_1_0"] = "/usr/local/lib/gstreamer-1.0"')
+
           File.write(target, str)
           File.chmod(0700, target)
         end
@@ -213,6 +217,11 @@ PYTHON
               'share/wine/wine.inf'
             ]
           end
+
+          if PROTON_VERSION.to_i > 10
+            paths.append('share/openxr/wineopenxr64.json')
+          end
+
           for path in paths
             target = File.join("#{target_dir}.tmp", path)
             if !File.exist?(target)

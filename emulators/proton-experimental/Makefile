@@ -1,5 +1,5 @@
 PORTNAME=	wine-proton-11
-DISTVERSION=	experimental-11.0-20261203
+DISTVERSION=	experimental-11.0-20261221
 CATEGORIES=	emulators
 
 MAINTAINER=	tmp386@live.com
@@ -48,7 +48,7 @@ USE_GCC=	yes
 USE_GITHUB=	yes
 GH_ACCOUNT=	ValveSoftware
 GH_PROJECT=	wine
-GH_TAGNAME=	9e1b158b072aa45e46e316b60cfac44dedeaed3b
+GH_TAGNAME=	99e19772ac5575219e0ec8fd2ba473742a7642b7
 
 USE_GL=		gl
 USE_GNOME=	glib20

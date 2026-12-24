@@ -23,10 +23,10 @@ P10="$STEAM_APPS/Proton 10.0"
 P11="$STEAM_APPS/Proton 11.0"
 
 if [ ! -e "${P11}.bak" ]; then
-    find "$P9" "$P10" "$P11" "$PE" -type d ! -name "proton" -exec chmod 755 {} +
+    # find "$P9" "$P10" "$P11" "$PE" -type d ! -name "proton" -exec chmod 755 {} +
     mv "$P11" "${P11}.bak"
     ln -sf "$PE" "$P11"
-    find "$P9" "$P10" "$P11" "$PE" -type f ! -name "proton" -exec chmod 555 {} +
+    # find "$P9" "$P10" "$P11" "$PE" -type f ! -name "proton" -exec chmod 555 {} +
 fi
 
 # Symlinks for Proton Experimental 10 DXVK + VKD3D-Proton builds

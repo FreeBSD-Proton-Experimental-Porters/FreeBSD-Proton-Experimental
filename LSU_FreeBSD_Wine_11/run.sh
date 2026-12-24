@@ -1,7 +1,7 @@
 #!/bin/sh
 
 if [ ! -f "$HOME/.i386-wine-pkg/usr/local/wine-proton-11/bin/wine" ]; then
-export PROTON_USE_WOW64=1
+    export PROTON_USE_WOW64=1
 fi
 
 # Workaround: in old WoW64 mode, libstdc++ crashes when lsteamclient.so

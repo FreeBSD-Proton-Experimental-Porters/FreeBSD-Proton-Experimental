@@ -4,7 +4,9 @@
 require 'fileutils'
 require_relative '../../bin/.utils'
 
-I386_PKG_ROOT = if ENV['PROTON_USE_WOW64'] != '1'
+NEW_WOW64 = ENV['PROTON_USE_WOW64'] == '1'
+
+I386_PKG_ROOT = if !NEW_WOW64
   ENV['LSU_i386_PKG_ROOT'] || ENV['WINE_i386_ROOT'] || File.join(ENV['HOME'], '.i386-wine-pkg')
 else
   '/'
@@ -38,6 +40,9 @@ def set_up_files(*paths)
   end
 end
 
+# Each mode needs its own tree: files/bin/wine and the i386 DLL links differ.
+PROTON_SUBDIR = NEW_WOW64 ? 'new-wow64' : 'old-wow64'
+
 wine64_bin = '/usr/local/wine-proton-11/bin/wine64'
 wine32_bin = File.join(I386_PKG_ROOT, 'usr/local/wine-proton-11/bin/wine')
 
@@ -58,7 +63,7 @@ if !KNOWN_VERSIONS[PROTON_VERSION]
   exit(1)
 end
 
-if PROTON_VERSION.to_i < 10 || ENV['PROTON_USE_WOW64'] != '1'
+if PROTON_VERSION.to_i < 10 || !NEW_WOW64
   wine32_version = `#{wine32_bin} --version`.chomp.delete_prefix("wine-")
   if PROTON_VERSION != wine32_version
     perr "#{wine64_bin} (#{PROTON_VERSION}) and #{wine32_bin} (#{wine32_version}) versions must match each other."
@@ -120,11 +125,11 @@ def set_up()
 
     Dir.chdir('FreeBSD_Proton') do
 
-      set_up_file("proton_#{PROTON_VERSION}") do |target|
+      set_up_file("proton_#{PROTON_VERSION}-#{PROTON_SUBDIR}") do |target|
         FileUtils.mkdir_p(target)
       end
 
-      Dir.chdir("proton_#{PROTON_VERSION}") do
+      Dir.chdir("proton_#{PROTON_VERSION}-#{PROTON_SUBDIR}") do
 
         for file in %w(filelock.py user_settings.sample.py LICENSE LICENSE.OFL proton_3.7_tracked_files version)
           set_up_file(file) do
@@ -253,7 +258,13 @@ PYTHON
             FileUtils.mkdir_p(target)
             Dir.chdir(target) do
               for file in Dir['/usr/local/wine-proton-11/bin/{msidb,wine,wine64,wineserver}']
-                safe_system('ln', '-s', file)
+                # bin/wine is the old WoW64 wrapper (it runs the i386 Wine), so
+                # new WoW64 has to point "wine" at the 64-bit loader instead.
+                if NEW_WOW64 && File.basename(file) == 'wine'
+                  safe_system('ln', '-s', '/usr/local/wine-proton-11/lib/wine/x86_64-unix/wine', 'wine')
+                else
+                  safe_system('ln', '-s', file)
+                end
               end
             end
           end
@@ -312,6 +323,20 @@ PYTHON
 end
 
 def run(args)
+    if NEW_WOW64
+      # With WINESERVER set, the port's loader patch picks bin/wine (i386) for
+      # 32-bit programs even when WINEARCH=wow64.
+      ENV.delete('WINESERVER')
+    else
+      # The port's loader patch derives bin/wine and bin/wine64 from WINESERVER.
+      # Without it, 32-bit programs silently fall back to new WoW64.
+      ENV['WINESERVER'] = '/usr/local/wine-proton-11/bin/wineserver'
+      ENV['WINE_i386_ROOT'] = I386_PKG_ROOT
+      ENV.delete('WINE_NO_WOW64')
+      # Stop the Proton script from enabling new WoW64 for certain games.
+      ENV['PROTON_USE_WOW64'] = '0'
+    end
+
     ENV['LSU_STEAMCLIENT_PATH']     = File.join(STEAM_ROOT_PATH, 'linux32/steamclient.so')
     ENV['LSU_STEAMCLIENT_ALT_PATH'] = File.join(LSU_TMPDIR_PATH, 'steamclient.so.patched')
 
@@ -321,12 +346,12 @@ def run(args)
     ].compact.join(':')
 
     ENV['LD_32_LIBRARY_PATH'] = [
-      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}/files/lib/i386-linux-gnu"),
-      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}/files/lib")
+      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}-#{PROTON_SUBDIR}/files/lib/i386-linux-gnu"),
+      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}-#{PROTON_SUBDIR}/files/lib")
     ].join(':')
     ENV['LD_LIBRARY_PATH']    = [
-      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}/files/lib/x86_64-linux-gnu"),
-      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}/files/lib64"),
+      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}-#{PROTON_SUBDIR}/files/lib/x86_64-linux-gnu"),
+      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}-#{PROTON_SUBDIR}/files/lib64"),
     ].join(':')
 
     ENV['DISABLE_VK_LAYER_VALVE_steam_overlay_1'] = '1' # avoids ubuntu12_32/steamoverlayvulkanlayer.so crash
@@ -336,7 +361,7 @@ def run(args)
     cmd = [
       ENV['LSU_SHIM_WRAPPER'] || 'c6-shim-env',
       File.expand_path('../../bin/lsu-wine-env', __dir__),
-      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}/proton"),
+      File.join(LSU_TMPDIR_PATH, "FreeBSD_Proton/proton_#{PROTON_VERSION}-#{PROTON_SUBDIR}/proton"),
       *args
     ]
     pwarn format_cmd(cmd)
